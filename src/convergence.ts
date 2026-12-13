@@ -33,13 +33,38 @@ export function probe(
   return result
 }
 
+type Load = {
+  name: string
+  kind: string
+  value: number
+  direction: string
+  start: number[]
+  stop: number[]
+}
+
+type Span = [number, number]
+
+// Invert the planner's XY snapping. Each end of a gap moves out to the
+// next line. Both runs use the same edge offset, so it cancels when
+// comparing spans. The shared transverse coordinate uses the nearest line.
+function originalSpan(lines: number[], at: number, other: number): Span {
+  const i = lines.indexOf(at)
+  if (i < 0) throw new Error("Snapped load terminal is off the mesh")
+  const prev = lines[i - 1] ?? -Infinity
+  const next = lines[i + 1] ?? Infinity
+  if (at < other) return [at, next]
+  if (at > other) return [prev, at]
+  return [(prev + at) / 2, (at + next) / 2]
+}
+
 async function read(dir: string) {
   const summary = await summarize(dir)
   if (!summary.reachedDecayTarget) throw new Error("Unfinished solver run")
   const json = (name: string) => Bun.file(join(dir, name + ".json")).json()
   const { mesh, threads, dumps, lumped, max_timesteps, ...physics } =
     await json("sim")
-  const { meshRes, pads, snapPassives, verifyConnectivity } = await json("job")
+  const { meshRes, pads, snapPassives, uniformXY, verifyConnectivity } =
+    await json("job")
   const audit = Bun.file(join(dir, "connectivity.json"))
   if (
     (verifyConnectivity || (await audit.exists())) &&
@@ -58,18 +83,28 @@ async function read(dir: string) {
       }
     }),
   )
+  const spans: Span[] = []
   const components = lumped.map(
-    ({ name, kind, value, direction }: Record<string, unknown>) => ({
-      name,
-      kind,
-      value,
-      direction,
-    }),
+    ({ name, kind, value, direction, start, stop }: Load) => {
+      const part = { name, kind, value, direction }
+      if (!snapPassives && !uniformXY) return { ...part, start, stop }
+      for (const [p, q] of [
+        [start, stop],
+        [stop, start],
+      ]) {
+        spans.push(
+          originalSpan(mesh.x, p[0], q[0]),
+          originalSpan(mesh.y, p[1], q[1]),
+        )
+      }
+      return { ...part, startZ: start[2], stopZ: stop[2] }
+    },
   )
   return {
     summary,
     meshRes,
     volumes,
+    spans,
     model: {
       physics,
       pads,
@@ -82,7 +117,11 @@ async function read(dir: string) {
 
 export async function compareMeshes(coarseDir: string, fineDir: string) {
   const [a, b] = await Promise.all([read(coarseDir), read(fineDir)])
-  if (!isDeepStrictEqual(a.model, b.model))
+  // Adjacent spans only touch at a tie, which the planner resolves one way.
+  if (
+    !isDeepStrictEqual(a.model, b.model) ||
+    a.spans.some(([lo, hi], i) => hi <= b.spans[i][0] || lo >= b.spans[i][1])
+  )
     throw new Error("Board geometry, source, loads or sweep changed")
   if (!(a.meshRes > b.meshRes && a.summary.stats.cells < b.summary.stats.cells))
     throw new Error("Expected a finer mesh")

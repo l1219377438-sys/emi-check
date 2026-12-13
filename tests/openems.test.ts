@@ -238,3 +238,82 @@ test("interpolates complex fields at a fixed physical position", () => {
   expect(probe(field, data, 1, [1, 4, 5])).toEqual([-5, 0, 0, 0, 0, 0])
   expect(() => probe(field, data, 0, [1, 4, 7])).toThrow("outside")
 })
+
+test("compares the same load placement, allowing in-pad grid snapping", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "emi-loads-"))
+  try {
+    const coarse = join(dir, "coarse")
+    const fine = join(dir, "fine")
+    const fields = [field, { ...field, quantity: "H", file: "H.bin" }]
+    const freqs = field.frames.map(({ f }) => f)
+    const dumps = fields.map(({ quantity }) => ({ quantity, freqs }))
+    const port = { re: [50, 50], im: [0, 0] }
+    const prepare = async (path: string, cells: number) => {
+      const write = (file: string, value: unknown) =>
+        Bun.write(join(path, file + ".json"), JSON.stringify(value))
+      await write("plan", { stats: { cells } })
+      await Bun.write(
+        join(path, "solver.log"),
+        "RunFDTD: end-criteria of -40.00dB reached after 2000 timesteps (-42.00dB)",
+      )
+      for (const f of fields)
+        await Bun.write(join(path, f.file), new Uint8Array(data.buffer))
+      await write("results", {
+        fields: { 1: fields },
+        runs: [{ seconds: 1 }],
+        freq: freqs,
+        s: { "1_1": { re: [0, 0], im: [0, 0] } },
+        zin: { 1: port },
+      })
+      return write
+    }
+    const a = await prepare(coarse, 100)
+    const b = await prepare(fine, 300)
+    const compare = () => compareMeshes(coarse, fine)
+    const sim = (
+      mesh: { x: number[]; y: number[] },
+      start: number[],
+      stop: number[],
+    ) => ({
+      substrate: { start: [1, 3, 0], stop: [2, 4, 3.5] },
+      end_criteria_db: -40,
+      dumps,
+      mesh,
+      lumped: [
+        { name: "C2", kind: "C", value: 1e-11, direction: "x", start, stop },
+      ],
+    })
+    const wide = { x: [1, 1.5, 2], y: [3, 3.5, 4] }
+    const narrow = {
+      x: [1, 1.2, 1.4, 1.6, 1.8, 2],
+      y: [3, 3.2, 3.4, 3.6, 3.8, 4],
+    }
+    await a("job", { meshRes: 0.5 })
+    await b("job", { meshRes: 0.2 })
+    await a("sim", sim(wide, [1.25, 3.6, 3.5], [1.75, 3.6, 3.5]))
+    await b("sim", sim(narrow, [1.25, 3.6, 3.5], [1.75, 3.6, 3.5]))
+    expect((await compare()).withinTolerance).toBe(true)
+    // Moving just one terminal invalidates the comparison even if fields agree.
+    await b("sim", sim(narrow, [1.26, 3.6, 3.5], [1.75, 3.6, 3.5]))
+    await expect(compare()).rejects.toThrow("loads")
+
+    for (const option of [{ snapPassives: true }, { uniformXY: true }]) {
+      await a("job", { meshRes: 0.5, ...option })
+      await b("job", { meshRes: 0.2, ...option })
+      // Both grids can result from the same [1.25, 1.75] span at y=3.6.
+      await a("sim", sim(wide, [1, 3.5, 3.5], [2, 3.5, 3.5]))
+      await b("sim", sim(narrow, [1.2, 3.6, 3.5], [1.8, 3.6, 3.5]))
+      expect((await compare()).withinTolerance).toBe(true)
+      await b("sim", sim(narrow, [1.2, 3, 3.5], [1.8, 3, 3.5]))
+      await expect(compare()).rejects.toThrow("loads")
+      await b("sim", sim(narrow, [1.2, 3.6, 3.5], [1.4, 3.6, 3.5]))
+      await expect(compare()).rejects.toThrow("loads")
+      await b("sim", sim(narrow, [1.2, 3.6, 0], [1.8, 3.6, 0]))
+      await expect(compare()).rejects.toThrow("loads")
+      await b("sim", sim(narrow, [1.25, 3.6, 3.5], [1.8, 3.6, 3.5]))
+      await expect(compare()).rejects.toThrow("off the mesh")
+    }
+  } finally {
+    await rm(dir, { recursive: true })
+  }
+})

@@ -38,7 +38,11 @@ Run the same source twice with successively smaller `meshRes` values in mm, usin
 bun src/convergence.ts runs/coarse/source-1 runs/fine/source-1
 ```
 
-The command reports the relative change in complex input impedance at each sampled sweep bin and the relative L2 error of the complex E and H vectors interpolated onto a common 21 × 21 grid 2 mm above the substrate. Each norm uses the finer solution as reference. The initial numerical targets are 5% for impedance and 10% for each field at every requested frequency. It exits nonzero outside tolerance or on invalid comparisons. Snapped passive endpoints can move within their pads. The example refines the in-plane grid only. Repeat with another refinement, inspect port passivity and verify meshed connectivity before interpreting field stability. These thresholds do not validate hardware accuracy.
+The command reports the relative change in complex input impedance at each sampled sweep bin and the relative L2 error of the complex E and H vectors interpolated onto a common 21 × 21 grid 2 mm above the substrate. Each norm uses the finer solution as reference. The initial numerical targets are 5% for impedance and 10% for each field at every requested frequency. It exits nonzero outside tolerance or on invalid comparisons.
+
+Keep the same board population and snapping settings for both runs. Passive terminals must match exactly unless the planner snaps them (`snapPassives` or `uniformXY`). In that case the layer must still match, and the two grids must allow a common original XY position for each terminal. This check cannot distinguish placements that snap to the same lines.
+
+The example refines the in-plane grid only. Repeat with another refinement, inspect port passivity and verify meshed connectivity before interpreting field stability. These thresholds do not validate hardware accuracy.
 
 The example enables `uniformXY` and `verifyConnectivity`. The latter checks the actual openEMS metal edges for open or bridged source nets after a solve. It requires labelled nets. Deliberately cropping a terminal net can fail this check. Review `connectivity.json` before comparing runs.
 
