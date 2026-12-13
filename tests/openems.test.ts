@@ -313,6 +313,22 @@ test("compares the same load placement, allowing in-pad grid snapping", async ()
       await b("sim", sim(narrow, [1.25, 3.6, 3.5], [1.8, 3.6, 3.5]))
       await expect(compare()).rejects.toThrow("off the mesh")
     }
+    // At y=3.33, nearest-line rounding picks the lower line on one mesh
+    // and the upper line on the other, despite equal rounded midpoints.
+    await a("job", { meshRes: 0.5, snapPassives: true })
+    await b("job", { meshRes: 0.2, snapPassives: true })
+    const y1 = [3, 3.08, 3.58, 4]
+    const y2 = [3, 3.28, 3.38, 4]
+    const nearest = (lines: number[]) =>
+      lines.reduce((p, v) => (Math.abs(v - 3.33) < Math.abs(p - 3.33) ? v : p))
+    const atY = (x: number[], y: number[], v: number) =>
+      sim({ x, y }, [x[0], v, 3.5], [x.at(-1)!, v, 3.5])
+    await a("sim", atY(wide.x, y1, nearest(y1)))
+    await b("sim", atY(narrow.x, y2, nearest(y2)))
+    expect((await compare()).withinTolerance).toBe(true)
+    // Two different lines of the very same grid cannot share a source.
+    await b("sim", atY(narrow.x, y1, y1[2]))
+    await expect(compare()).rejects.toThrow("loads")
   } finally {
     await rm(dir, { recursive: true })
   }

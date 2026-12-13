@@ -42,7 +42,11 @@ type Load = {
   stop: number[]
 }
 
-type Span = [number, number]
+type Span = {
+  lo: number
+  hi: number
+  cell?: { prev: number; at: number; next: number }
+}
 
 // Invert the planner's XY snapping. Each end of a gap moves out to the
 // next line. Both runs use the same edge offset, so it cancels when
@@ -52,9 +56,25 @@ function originalSpan(lines: number[], at: number, other: number): Span {
   if (i < 0) throw new Error("Snapped load terminal is off the mesh")
   const prev = lines[i - 1] ?? -Infinity
   const next = lines[i + 1] ?? Infinity
-  if (at < other) return [at, next]
-  if (at > other) return [prev, at]
-  return [(prev + at) / 2, (at + next) / 2]
+  if (at < other) return { lo: at, hi: next }
+  if (at > other) return { lo: prev, hi: at }
+  return {
+    lo: (prev + at) / 2,
+    hi: (at + next) / 2,
+    cell: { prev, at, next },
+  }
+}
+
+function overlap(a: Span, b: Span) {
+  const [left, right] = a.lo <= b.lo ? [a, b] : [b, a]
+  if (left.hi > right.lo) return true
+  const l = left.cell
+  const r = right.cell
+  // At a midpoint the same two lines always break a tie the same way.
+  // With different spacings, rounded distances can favor opposite sides.
+  if (!l || !r || (l.next === r.at && r.prev === l.at)) return false
+  const scale = Math.max(1, Math.abs(l.at), Math.abs(r.at))
+  return right.lo - left.hi <= 4 * Number.EPSILON * scale
 }
 
 async function read(dir: string) {
@@ -117,10 +137,9 @@ async function read(dir: string) {
 
 export async function compareMeshes(coarseDir: string, fineDir: string) {
   const [a, b] = await Promise.all([read(coarseDir), read(fineDir)])
-  // Adjacent spans only touch at a tie, which the planner resolves one way.
   if (
     !isDeepStrictEqual(a.model, b.model) ||
-    a.spans.some(([lo, hi], i) => hi <= b.spans[i][0] || lo >= b.spans[i][1])
+    a.spans.some((span, i) => !overlap(span, b.spans[i]))
   )
     throw new Error("Board geometry, source, loads or sweep changed")
   if (!(a.meshRes > b.meshRes && a.summary.stats.cells < b.summary.stats.cells))
