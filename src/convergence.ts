@@ -1,10 +1,12 @@
+import { asEmiError, failure, reportError } from "./emi-error"
 import { join } from "node:path"
 import { isDeepStrictEqual } from "node:util"
 import { type Field, summarize } from "./openems"
 
 function bracket(axis: number[], value: number) {
   const hi = axis.findIndex((v, i) => i > 0 && v >= value)
-  if (hi < 1 || value < axis[0]) throw new Error("Probe outside field volume")
+  if (hi < 1 || value < axis[0])
+    throw failure("invalid_comparison", "Probe outside field volume")
   const t = (value - axis[hi - 1]) / (axis[hi] - axis[hi - 1])
   return [
     [hi - 1, 1 - t],
@@ -53,7 +55,8 @@ type Span = {
 // comparing spans. The shared transverse coordinate uses the nearest line.
 function originalSpan(lines: number[], at: number, other: number): Span {
   const i = lines.indexOf(at)
-  if (i < 0) throw new Error("Snapped load terminal is off the mesh")
+  if (i < 0)
+    throw failure("invalid_results", "Snapped load terminal is off the mesh")
   const prev = lines[i - 1] ?? -Infinity
   const next = lines[i + 1] ?? Infinity
   if (at < other) return { lo: at, hi: next }
@@ -79,7 +82,8 @@ function overlap(a: Span, b: Span) {
 
 async function read(dir: string) {
   const summary = await summarize(dir)
-  if (!summary.reachedDecayTarget) throw new Error("Unfinished solver run")
+  if (!summary.reachedDecayTarget)
+    throw failure("convergence_failed", "Unfinished solver run")
   const json = (name: string) => Bun.file(join(dir, name + ".json")).json()
   const { mesh, threads, dumps, lumped, max_timesteps, ...physics } =
     await json("sim")
@@ -90,7 +94,7 @@ async function read(dir: string) {
     (verifyConnectivity || (await audit.exists())) &&
     !(await audit.json()).passed
   )
-    throw new Error("Open or bridged terminal nets")
+    throw failure("connectivity_failed", "Open or bridged terminal nets")
   const { fields } = await json("results")
   const volumes = await Promise.all(
     ["E", "H"].map(async (q) => {
@@ -135,18 +139,47 @@ async function read(dir: string) {
   }
 }
 
-export async function compareMeshes(coarseDir: string, fineDir: string) {
-  const [a, b] = await Promise.all([read(coarseDir), read(fineDir)])
+type Criteria = {
+  heightMm: number
+  side: number
+  tolerance: { impedance: number; field: number }
+}
+
+export async function compareMeshes(
+  coarseDir: string,
+  fineDir: string,
+  criteria: Criteria,
+) {
+  const { heightMm, side, tolerance } = criteria ?? {}
+  if (
+    !Number.isFinite(heightMm) ||
+    heightMm < 0 ||
+    !Number.isSafeInteger(side) ||
+    side < 2 ||
+    ![tolerance?.impedance, tolerance?.field].every(
+      (v) => Number.isFinite(v) && v >= 0,
+    )
+  )
+    throw failure(
+      "invalid_comparison",
+      "Supply heightMm, side >= 2 and non-negative impedance and field tolerances",
+    )
+  const [a, b] = await Promise.all([read(coarseDir), read(fineDir)]).catch(
+    (error) => {
+      throw asEmiError(error, "invalid_results")
+    },
+  )
   if (
     !isDeepStrictEqual(a.model, b.model) ||
     a.spans.some((span, i) => !overlap(span, b.spans[i]))
   )
-    throw new Error("Board geometry, source, loads or sweep changed")
+    throw failure(
+      "invalid_comparison",
+      "Board geometry, source, loads or sweep changed",
+    )
   if (!(a.meshRes > b.meshRes && a.summary.stats.cells < b.summary.stats.cells))
-    throw new Error("Expected a finer mesh")
+    throw failure("invalid_comparison", "Expected a finer mesh")
   const { start, stop } = b.model.physics.substrate
-  const heightMm = 2
-  const side = 21
   const ports: {
     frequencyHz: number
     impedanceOhm: { re: number; im: number }
@@ -154,7 +187,7 @@ export async function compareMeshes(coarseDir: string, fineDir: string) {
   const samples = ports.map((port, i) => {
     const prev = a.summary.portSamples[i]
     if (prev.frequencyHz !== port.frequencyHz)
-      throw new Error("Port frequencies changed")
+      throw failure("invalid_comparison", "Port frequencies changed")
     const { re, im } = port.impedanceOhm
     const impedanceError =
       Math.hypot(re - prev.impedanceOhm.re, im - prev.impedanceOhm.im) /
@@ -180,7 +213,7 @@ export async function compareMeshes(coarseDir: string, fineDir: string) {
       return Math.sqrt(diff / power)
     })
     if (![impedanceError, ...errors].every(Number.isFinite))
-      throw new Error("Undefined relative error")
+      throw failure("invalid_comparison", "Undefined relative error")
     return {
       fieldHz: b.volumes[0].field.frames[i].f,
       portHz: port.frequencyHz,
@@ -189,7 +222,6 @@ export async function compareMeshes(coarseDir: string, fineDir: string) {
       hError: errors[1],
     }
   })
-  const tolerance = { impedance: 0.05, field: 0.1 }
   const withinTolerance = samples.every(
     ({ impedanceError, eError, hError }) =>
       impedanceError <= tolerance.impedance &&
@@ -208,10 +240,22 @@ export async function compareMeshes(coarseDir: string, fineDir: string) {
 }
 
 if (import.meta.main) {
-  const dirs = Bun.argv.slice(2)
-  if (dirs.length !== 2)
-    throw new Error("Specify coarse and fine source directories")
-  const result = await compareMeshes(dirs[0], dirs[1])
-  console.log(JSON.stringify(result, null, 2))
-  if (!result.withinTolerance) process.exitCode = 1
+  try {
+    const dirs = Bun.argv.slice(2)
+    if (dirs.length !== 3)
+      throw failure(
+        "invalid_comparison",
+        "Specify coarse and fine source directories and criteria JSON",
+      )
+    const result = await compareMeshes(
+      dirs[0],
+      dirs[1],
+      await Bun.file(dirs[2]).json(),
+    )
+    console.log(JSON.stringify(result, null, 2))
+    if (!result.withinTolerance)
+      throw failure("convergence_failed", "Mesh comparison exceeded tolerance")
+  } catch (error) {
+    reportError(error)
+  }
 }

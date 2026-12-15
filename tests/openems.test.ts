@@ -1,12 +1,14 @@
+import fixture from "../examples/fixture.json"
+import criteria from "../examples/comparison.json"
 import { compareMeshes, probe } from "../src/convergence"
 import { expect, test } from "bun:test"
-import { fieldPeaks, summarize } from "../src/openems"
+import { type Field, fieldPeaks, summarize } from "../src/openems"
 import { mkdtemp, rm } from "node:fs/promises"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 
-const field = {
-  quantity: "E" as const,
+const field: Field = {
+  quantity: "E",
   file: "E.bin",
   components: 6,
   x: [1, 2],
@@ -25,10 +27,21 @@ test("combines complex vector components and decodes x-fastest positions per fre
     { frequencyHz: 1e8, peakMagnitude: 2.5, positionMm: [2, 3, 6] },
     { frequencyHz: 5e8, peakMagnitude: 5, positionMm: [1, 4, 5] },
   ])
+})
+
+test("rejects a truncated field volume", () => {
   expect(() => fieldPeaks(field, data.slice(1))).toThrow("volume")
 })
 
-test("keeps solver limits visible and rejects incomplete E/H results", async () => {
+const magneticField: Field = { ...field, quantity: "H", file: "H.bin" }
+const completedLog =
+  "RunFDTD: end-criteria of -40.00dB reached after 133988 timesteps (-40.08dB)"
+
+async function summarizeFixture(
+  log: string,
+  fields = [field, magneticField],
+  freq = [1e8, 5e8],
+) {
   const dir = await mkdtemp(join(tmpdir(), "emi-fields-"))
   try {
     await Bun.write(join(dir, "plan.json"), "{}")
@@ -39,60 +52,70 @@ test("keeps solver limits visible and rejects incomplete E/H results", async () 
         dumps: ["E", "H"].map((quantity) => ({ quantity, freqs: [1e8, 5e8] })),
       }),
     )
-    await Bun.write(
-      join(dir, "solver.log"),
-      "Warning: Unused primitive\nWarning: Unused primitive\nRunFDTD: Warning: Max. number of timesteps was reached before the end-criteria\nTime for 50000 iterations with 273240.00 cells",
-    )
-    const fields = [field, { ...field, quantity: "H", file: "H.bin" }]
+    await Bun.write(join(dir, "solver.log"), log)
     for (const f of fields)
       await Bun.write(join(dir, f.file), new Uint8Array(data.buffer))
-    const write = () =>
-      Bun.write(
-        join(dir, "results.json"),
-        JSON.stringify({
-          fields: { 1: fields },
-          runs: [{ seconds: 123 }],
-          freq: [1e8, 5e8],
-          s: { "1_1": { re: [0, 1.002], im: [0, 0] } },
-          zin: { 1: { re: [50, 100], im: [0, 0] } },
-        }),
-      )
-    await write()
-    expect(await summarize(dir)).toMatchObject({
-      iterations: 50000,
-      solverCells: 273240,
-      finalDecayDb: null,
-      hitStepLimit: true,
-      reachedDecayTarget: false,
-      maxS11: 1.002,
-      unusedPrimitives: 2,
-      seconds: 123,
-    })
-    const log = join(dir, "solver.log")
     await Bun.write(
-      log,
-      "RunFDTD: end-criteria of -40.00dB reached after 6513 timesteps (-nandB)",
+      join(dir, "results.json"),
+      JSON.stringify({
+        fields: { 1: fields },
+        runs: [{ seconds: 123 }],
+        freq,
+        s: { "1_1": { re: [0, 1.002], im: [0, 0] } },
+        zin: { 1: { re: [50, 100], im: [0, 0] } },
+      }),
     )
-    await expect(summarize(dir)).rejects.toThrow("Non-finite")
-    await Bun.write(log, "[@ 2s] Timestep: 4342 || Energy: ~  -nan (-  nandB)")
-    await expect(summarize(dir)).rejects.toThrow("Non-finite")
-    await Bun.write(
-      log,
-      "RunFDTD: end-criteria of -40.00dB reached after 133988 timesteps (-40.08dB)",
-    )
-    expect(await summarize(dir)).toMatchObject({
-      finalDecayDb: -40.08,
-      reachedDecayTarget: true,
-    })
-    fields[1] = { ...fields[1], frames: [{ f: 1e8 }] }
-    await write()
-    await expect(summarize(dir)).rejects.toThrow("frequencies")
-    fields.pop()
-    await write()
-    await expect(summarize(dir)).rejects.toThrow("Missing H")
+    return await summarize(dir)
   } finally {
     await rm(dir, { recursive: true })
   }
+}
+
+test("reports the timestep limit and solver warnings without claiming decay", async () => {
+  const summary = await summarizeFixture(
+    "Warning: Unused primitive\nWarning: Unused primitive\nRunFDTD: Warning: Max. number of timesteps was reached before the end-criteria\nTime for 50000 iterations with 273240.00 cells",
+  )
+  expect(summary).toMatchObject({
+    iterations: 50000,
+    solverCells: 273240,
+    finalDecayDb: null,
+    hitStepLimit: true,
+    reachedDecayTarget: false,
+    maxS11: 1.002,
+    unusedPrimitives: 2,
+    seconds: 123,
+  })
+})
+
+test("rejects non-finite final decay even when openEMS reports success", async () => {
+  const log =
+    "RunFDTD: end-criteria of -40.00dB reached after 6513 timesteps (-nandB)"
+  await expect(summarizeFixture(log)).rejects.toThrow("Non-finite")
+})
+
+test("rejects non-finite energy during a timestep", async () => {
+  const log = "[@ 2s] Timestep: 4342 || Energy: ~  -nan (-  nandB)"
+  await expect(summarizeFixture(log)).rejects.toThrow("Non-finite")
+})
+
+test("reports the final decay when the solver reaches the target", async () => {
+  expect(await summarizeFixture(completedLog)).toMatchObject({
+    finalDecayDb: -40.08,
+    reachedDecayTarget: true,
+  })
+})
+
+test("rejects an H volume missing a requested frequency", async () => {
+  const incomplete = { ...magneticField, frames: [{ f: 1e8 }] }
+  await expect(
+    summarizeFixture(completedLog, [field, incomplete]),
+  ).rejects.toThrow("frequencies")
+})
+
+test("rejects results missing the H volume", async () => {
+  await expect(summarizeFixture(completedLog, [field])).rejects.toThrow(
+    "Missing H",
+  )
 })
 
 test.skipIf(!process.env.OPENEMS_GUI)(
@@ -109,11 +132,18 @@ test.skipIf(!process.env.OPENEMS_GUI)(
       await Bun.write(
         config,
         JSON.stringify({
+          ...fixture,
+          paddingMm: 2,
+          passiveRadiusMm: 5,
           meshRes: 0.3,
           maxTimesteps: 50000,
           fStopGHz: 6,
           freqsGHz: [1],
           sources: ["C1", "C2"].map((name) => ({
+            components: {
+              C1: name === "C1" ? "port" : "ideal",
+              C2: name === "C2" ? "port" : "ideal",
+            },
             pads: [name + ".pin1", name + ".pin2"],
             impedance: 50,
             region,
@@ -168,12 +198,9 @@ test.skipIf(!process.env.OPENEMS_GUI || !process.env.OPENEMS_PYTHON)(
         await Bun.write(
           config,
           JSON.stringify({
+            ...fixture,
             meshRes,
-            fStopGHz: 6,
-            freqsGHz: [0.1, 0.5, 1],
-            threads: 2,
             maxTimesteps,
-            sources: [{ pads: ["C1.pin1", "C1.pin2"], impedance: 50 }],
           }),
         )
         const proc = Bun.spawn(
@@ -212,12 +239,17 @@ test.skipIf(!process.env.OPENEMS_GUI || !process.env.OPENEMS_PYTHON)(
       expect(refined.code, refined.message).toBe(0)
       const coarse = join(solved.output, "source-1")
       const fine = join(refined.output, "source-1")
-      const comparison = await compareMeshes(coarse, fine)
+      const comparison = await compareMeshes(coarse, fine, criteria)
       expect(comparison.samples).toHaveLength(3)
-      await expect(compareMeshes(fine, coarse)).rejects.toThrow("finer mesh")
+      expect(comparison.withinTolerance).toBe(true)
+      for (const sample of comparison.samples)
+        expect(sample.portHz).toBe(sample.fieldHz)
+      await expect(compareMeshes(fine, coarse, criteria)).rejects.toThrow(
+        "finer mesh",
+      )
       const partial = await run(1500)
       expect(partial.code).toBe(1)
-      expect(partial.message).toContain("decay target")
+      expect(partial.message).toContain("convergence_failed: ")
       expect(partial.report.jobs[0].hitStepLimit).toBe(true)
     } finally {
       await rm(dir, { recursive: true })
@@ -239,12 +271,30 @@ test("interpolates complex fields at a fixed physical position", () => {
   expect(() => probe(field, data, 0, [1, 4, 7])).toThrow("outside")
 })
 
+test("a nearby port frequency cannot substitute for the requested sample", async () => {
+  await expect(
+    summarizeFixture(completedLog, undefined, [1.05e8, 5e8]),
+  ).rejects.toThrow("exact port sample")
+})
+
+test("mesh comparison requires an explicit sampling plane and tolerances", async () => {
+  await expect(
+    compareMeshes("a", "b", { ...criteria, side: 1 }),
+  ).rejects.toThrow("side")
+  await expect(
+    compareMeshes("a", "b", {
+      ...criteria,
+      tolerance: { ...criteria.tolerance, field: -1 },
+    }),
+  ).rejects.toThrow("tolerances")
+})
+
 test("compares the same load placement, allowing in-pad grid snapping", async () => {
   const dir = await mkdtemp(join(tmpdir(), "emi-loads-"))
   try {
     const coarse = join(dir, "coarse")
     const fine = join(dir, "fine")
-    const fields = [field, { ...field, quantity: "H", file: "H.bin" }]
+    const fields = [field, magneticField]
     const freqs = field.frames.map(({ f }) => f)
     const dumps = fields.map(({ quantity }) => ({ quantity, freqs }))
     const port = { re: [50, 50], im: [0, 0] }
@@ -252,10 +302,7 @@ test("compares the same load placement, allowing in-pad grid snapping", async ()
       const write = (file: string, value: unknown) =>
         Bun.write(join(path, file + ".json"), JSON.stringify(value))
       await write("plan", { stats: { cells } })
-      await Bun.write(
-        join(path, "solver.log"),
-        "RunFDTD: end-criteria of -40.00dB reached after 2000 timesteps (-42.00dB)",
-      )
+      await Bun.write(join(path, "solver.log"), completedLog)
       for (const f of fields)
         await Bun.write(join(path, f.file), new Uint8Array(data.buffer))
       await write("results", {
@@ -269,7 +316,7 @@ test("compares the same load placement, allowing in-pad grid snapping", async ()
     }
     const a = await prepare(coarse, 100)
     const b = await prepare(fine, 300)
-    const compare = () => compareMeshes(coarse, fine)
+    const compare = () => compareMeshes(coarse, fine, criteria)
     const sim = (
       mesh: { x: number[]; y: number[] },
       start: number[],
@@ -295,7 +342,9 @@ test("compares the same load placement, allowing in-pad grid snapping", async ()
     expect((await compare()).withinTolerance).toBe(true)
     // Moving just one terminal invalidates the comparison even if fields agree.
     await b("sim", sim(narrow, [1.26, 3.6, 3.5], [1.75, 3.6, 3.5]))
-    await expect(compare()).rejects.toThrow("loads")
+    await expect(compare()).rejects.toMatchObject({
+      errorData: { error_type: "invalid_comparison" },
+    })
 
     for (const option of [{ snapPassives: true }, { uniformXY: true }]) {
       await a("job", { meshRes: 0.5, ...option })
@@ -311,7 +360,10 @@ test("compares the same load placement, allowing in-pad grid snapping", async ()
       await b("sim", sim(narrow, [1.2, 3.6, 0], [1.8, 3.6, 0]))
       await expect(compare()).rejects.toThrow("loads")
       await b("sim", sim(narrow, [1.25, 3.6, 3.5], [1.8, 3.6, 3.5]))
-      await expect(compare()).rejects.toThrow("off the mesh")
+      await expect(compare()).rejects.toMatchObject({
+        errorData: { error_type: "invalid_results" },
+        message: "Snapped load terminal is off the mesh",
+      })
     }
     // At y=3.33, nearest-line rounding picks the lower line on one mesh
     // and the upper line on the other, despite equal rounded midpoints.
